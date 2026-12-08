@@ -1,0 +1,147 @@
+name: Deploy MovieMatch
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  APP_REPO: HibaFourati/MovieMatch
+  ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+  ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+  ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+  ARM_USE_OIDC: true
+
+jobs:
+  infra:
+    runs-on: ubuntu-latest
+    outputs:
+      rg: ${{ steps.out.outputs.rg }}
+      func_name: ${{ steps.out.outputs.func_name }}
+      func_url: ${{ steps.out.outputs.func_url }}
+      swa_name: ${{ steps.out.outputs.swa_name }}
+    defaults:
+      run:
+        working-directory: infra
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+      - run: terraform fmt -check
+      - run: terraform init
+      - run: terraform validate
+      - run: terraform plan -out=tfplan
+      - name: Apply (main uniquement)
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        run: terraform apply -auto-approve tfplan
+      - name: Lire les outputs
+        id: out
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        run: |
+          echo "rg=$(terraform output -raw resource_group)" >> $GITHUB_OUTPUT
+          echo "func_name=$(terraform output -raw function_app_name)" >> $GITHUB_OUTPUT
+          echo "func_url=$(terraform output -raw function_app_url)" >> $GITHUB_OUTPUT
+          echo "swa_name=$(terraform output -raw static_web_app_name)" >> $GITHUB_OUTPUT
+
+  deploy-api:
+    needs: infra
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.APP_REPO }}
+          token: ${{ secrets.APP_REPO_TOKEN }}
+          path: app
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Assembler le dossier de déploiement
+        run: |
+          mkdir -p deploy/data/raw
+          cp -r app/backend deploy/backend
+          rm -f deploy/backend/test_*.py
+          find deploy -name "__pycache__" -type d -prune -exec rm -rf {} +
+          cp azure/function_app.py azure/host.json deploy/
+          cp app/backend/requirements.txt deploy/requirements.txt
+          printf "\nazure-functions\n" >> deploy/requirements.txt
+
+      - name: Télécharger MovieLens (non versionné dans le dépôt)
+        run: |
+          curl -fL https://files.grouplens.org/datasets/movielens/ml-latest-small.zip -o ml.zip
+          unzip -q ml.zip
+          cp ml-latest-small/movies.csv ml-latest-small/ratings.csv deploy/data/raw/
+
+      - name: Installer les dépendances Python
+        run: pip install -r deploy/requirements.txt --target deploy/.python_packages/lib/site-packages
+
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - uses: Azure/functions-action@v1
+        with:
+          app-name: ${{ needs.infra.outputs.func_name }}
+          package: deploy
+          scm-do-build-during-deployment: false
+          enable-oryx-build: false
+
+  deploy-frontend:
+    needs: [infra, deploy-api]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.APP_REPO }}
+          token: ${{ secrets.APP_REPO_TOKEN }}
+          path: app
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Token de déploiement du Static Web App
+        id: token
+        run: |
+          T=$(az staticwebapp secrets list -n ${{ needs.infra.outputs.swa_name }} \
+              -g ${{ needs.infra.outputs.rg }} --query properties.apiKey -o tsv)
+          echo "::add-mask::$T"
+          echo "token=$T" >> $GITHUB_OUTPUT
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/frontend/package-lock.json
+
+      - name: Build React
+        working-directory: app/frontend
+        env:
+          VITE_API_URL: ${{ needs.infra.outputs.func_url }}
+        run: |
+          npm ci
+          npm run build
+
+      - name: Ajouter la configuration de routage
+        run: cp azure/staticwebapp.config.json app/frontend/dist/
+
+      - uses: Azure/static-web-apps-deploy@v1
+        with:
+          azure_static_web_apps_api_token: ${{ steps.token.outputs.token }}
+          action: upload
+          app_location: app/frontend/dist
+          skip_app_build: true
