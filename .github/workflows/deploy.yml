@@ -25,7 +25,8 @@ jobs:
       rg: ${{ steps.out.outputs.rg }}
       func_name: ${{ steps.out.outputs.func_name }}
       func_url: ${{ steps.out.outputs.func_url }}
-      swa_name: ${{ steps.out.outputs.swa_name }}
+      web_storage: ${{ steps.out.outputs.web_storage }}
+      web_url: ${{ steps.out.outputs.web_url }}
     defaults:
       run:
         working-directory: infra
@@ -35,7 +36,7 @@ jobs:
         with:
           terraform_wrapper: false
       - run: terraform fmt -check
-      - run: terraform init
+      - run: terraform init -upgrade
       - run: terraform validate
       - run: terraform plan -out=tfplan
       - name: Apply (main uniquement)
@@ -48,7 +49,8 @@ jobs:
           echo "rg=$(terraform output -raw resource_group)" >> $GITHUB_OUTPUT
           echo "func_name=$(terraform output -raw function_app_name)" >> $GITHUB_OUTPUT
           echo "func_url=$(terraform output -raw function_app_url)" >> $GITHUB_OUTPUT
-          echo "swa_name=$(terraform output -raw static_web_app_name)" >> $GITHUB_OUTPUT
+          echo "web_storage=$(terraform output -raw web_storage_name)" >> $GITHUB_OUTPUT
+          echo "web_url=$(terraform output -raw web_url)" >> $GITHUB_OUTPUT
 
   deploy-api:
     needs: infra
@@ -61,9 +63,6 @@ jobs:
           repository: ${{ env.APP_REPO }}
           token: ${{ secrets.APP_REPO_TOKEN }}
           path: app
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
 
       - name: Assembler le dossier de déploiement
         run: |
@@ -81,9 +80,6 @@ jobs:
           unzip -q ml.zip
           cp ml-latest-small/movies.csv ml-latest-small/ratings.csv deploy/data/raw/
 
-      - name: Installer les dépendances Python
-        run: pip install -r deploy/requirements.txt --target deploy/.python_packages/lib/site-packages
-
       - uses: azure/login@v2
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
@@ -94,8 +90,8 @@ jobs:
         with:
           app-name: ${{ needs.infra.outputs.func_name }}
           package: deploy
-          scm-do-build-during-deployment: false
-          enable-oryx-build: false
+          sku: flexconsumption
+          remote-build: true
 
   deploy-frontend:
     needs: [infra, deploy-api]
@@ -114,14 +110,6 @@ jobs:
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Token de déploiement du Static Web App
-        id: token
-        run: |
-          T=$(az staticwebapp secrets list -n ${{ needs.infra.outputs.swa_name }} \
-              -g ${{ needs.infra.outputs.rg }} --query properties.apiKey -o tsv)
-          echo "::add-mask::$T"
-          echo "token=$T" >> $GITHUB_OUTPUT
-
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -136,12 +124,9 @@ jobs:
           npm ci
           npm run build
 
-      - name: Ajouter la configuration de routage
-        run: cp azure/staticwebapp.config.json app/frontend/dist/
-
-      - uses: Azure/static-web-apps-deploy@v1
-        with:
-          azure_static_web_apps_api_token: ${{ steps.token.outputs.token }}
-          action: upload
-          app_location: app/frontend/dist
-          skip_app_build: true
+      - name: Publier le front sur le site statique du stockage
+        run: |
+          KEY=$(az storage account keys list -g ${{ needs.infra.outputs.rg }} -n ${{ needs.infra.outputs.web_storage }} --query "[0].value" -o tsv)
+          echo "::add-mask::$KEY"
+          az storage blob upload-batch --account-name ${{ needs.infra.outputs.web_storage }} --account-key "$KEY" -d '$web' -s app/frontend/dist --overwrite
+          echo "Application en ligne : ${{ needs.infra.outputs.web_url }}"
